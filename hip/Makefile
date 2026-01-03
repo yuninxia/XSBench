@@ -55,6 +55,12 @@ ifeq ($(OPTIMIZE),yes)
   CFLAGS += -O3
 endif
 
+# HPCToolkit profiling flags (always needed for PC sampling)
+CFLAGS += -g -fno-omit-frame-pointer
+
+# GPU architecture for MI300A
+CFLAGS += --offload-arch=gfx942
+
 #===============================================================================
 # Targets to Build
 #===============================================================================

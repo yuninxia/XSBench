@@ -1,4 +1,5 @@
 #include "XSbench_header.h"
+#include <string.h>
 
 // Prints program logo
 void logo(int version)
@@ -218,7 +219,8 @@ void print_CLI_error(void)
 	printf("  -h <hash bins>           Number of hash bins (only relevant when used with \"-G hash\")\n");
 	printf("  -b <binary mode>         Read or write all data structures to file. If reading, this will skip initialization phase. (read, write)\n");
 	printf("  -k <kernel ID>           Specifies which kernel to run. 0 is baseline, 1, 2, etc are optimized variants. (0 is default.)\n");
-	printf("Default is equivalent to: -m history -s large -l 34 -p 500000 -G unionized -k 0\n");
+	printf("  -smem <KB>               Dynamic shared memory in KB for occupancy control (0=high occ, 48=low occ)\n");
+	printf("Default is equivalent to: -m history -s large -l 34 -p 500000 -G unionized -k 0 -smem 0\n");
 	printf("See readme for full description of default run values\n");
 	exit(4);
 }
@@ -256,7 +258,10 @@ Inputs read_CLI( int argc, char * argv[] )
 
 	// defaults to baseline kernel
 	input.kernel_id = 0;
-	
+
+	// defaults to 0 KB shared memory (high occupancy)
+	input.smem_kb = 0;
+
 	// defaults to H-M Large benchmark
 	input.HM = (char *) malloc( 6 * sizeof(char) );
 	input.HM[0] = 'l' ; 
@@ -390,6 +395,16 @@ Inputs read_CLI( int argc, char * argv[] )
 			if( ++i < argc )
 			{
 				input.kernel_id = atoi(argv[i]);
+			}
+			else
+				print_CLI_error();
+		}
+		// shared memory for occupancy control (-smem)
+		else if( strcmp(arg, "-smem") == 0 )
+		{
+			if( ++i < argc )
+			{
+				input.smem_kb = atoi(argv[i]);
 			}
 			else
 				print_CLI_error();

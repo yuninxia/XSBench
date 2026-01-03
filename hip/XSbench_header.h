@@ -59,6 +59,7 @@ typedef struct{
 	int simulation_method;
 	int binary_mode;
 	int kernel_id;
+	int smem_kb;  // Dynamic shared memory in KB for occupancy control (0 = high occ, 48 = low occ)
 } Inputs;
 
 typedef struct{

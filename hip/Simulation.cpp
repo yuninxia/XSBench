@@ -23,7 +23,13 @@ unsigned long long run_event_based_simulation_baseline(Inputs in, SimulationData
 	int nthreads = 256;
 	int nblocks = ceil( (double) in.lookups / (double) nthreads);
 
-	hipLaunchKernelGGL(xs_lookup_kernel_baseline, dim3(nblocks), dim3(nthreads), 0, 0,  in, GSD );
+	// Dynamic shared memory for occupancy control
+	// 0 KB = high occupancy (max blocks per CU)
+	// 48 KB = low occupancy (~1 block per CU on MI300A with 64KB LDS)
+	size_t smem_bytes = in.smem_kb * 1024;
+	if( mype == 0) printf("Dynamic shared memory: %zu bytes (%d KB)\n", smem_bytes, in.smem_kb);
+
+	hipLaunchKernelGGL(xs_lookup_kernel_baseline, dim3(nblocks), dim3(nthreads), smem_bytes, 0,  in, GSD );
 	gpuErrchk( hipPeekAtLastError() );
 	gpuErrchk( hipDeviceSynchronize() );
 	
@@ -49,11 +55,19 @@ unsigned long long run_event_based_simulation_baseline(Inputs in, SimulationData
 // material lookups are costly. This kernel constitutes baseline performance.
 __global__ void xs_lookup_kernel_baseline(Inputs in, SimulationData GSD )
 {
+	// Dynamic shared memory for occupancy control
+	// This prevents compiler from optimizing away the shared memory allocation
+	extern __shared__ char smem_placeholder[];
+
 	// The lookup ID. Used to set the seed, and to store the verification value
 	const int i = blockIdx.x *blockDim.x + threadIdx.x;
 
 	if( i >= in.lookups )
 		return;
+
+	// Touch shared memory to prevent optimization (only thread 0)
+	if( threadIdx.x == 0 )
+		smem_placeholder[0] = 0;
 
 	// Set the initial seed value
 	uint64_t seed = STARTING_SEED;	
