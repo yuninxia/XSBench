@@ -46,7 +46,17 @@ SimulationData grid_init_do_not_profile( Inputs in, int mype )
 	// Sort so that each nuclide has data stored in ascending energy order.
 	for( int i = 0; i < in.n_isotopes; i++ )
 		qsort( &SD.nuclide_grid[i*in.n_gridpoints], in.n_gridpoints, sizeof(NuclideGridPoint), NGP_compare);
-	
+
+	// OPT: Extract energy-only array for cache-efficient binary search.
+	// Binary search reads only the 8-byte energy field but the full
+	// NuclideGridPoint struct is 48 bytes — extracting energies into a
+	// contiguous double array gives 6x better cache-line utilization.
+	SD.nuclide_grid_energy = (double *) malloc( SD.length_nuclide_grid * sizeof(double) );
+	assert(SD.nuclide_grid_energy != NULL);
+	nbytes += SD.length_nuclide_grid * sizeof(double);
+	for( int i = 0; i < SD.length_nuclide_grid; i++ )
+		SD.nuclide_grid_energy[i] = SD.nuclide_grid[i].energy;
+
 	// error debug check
 	/*
 	for( int i = 0; i < in.n_isotopes; i++ )

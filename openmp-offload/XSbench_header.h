@@ -66,6 +66,7 @@ typedef struct{
 	double * unionized_energy_array;    // Length = length_unionized_energy_array
 	int * index_grid;                   // Length = length_index_grid
 	NuclideGridPoint * nuclide_grid;    // Length = length_nuclide_grid
+	double * nuclide_grid_energy;       // Length = length_nuclide_grid (energy-only, for binary search)
 	int length_num_nucs;
 	int length_concs;
 	int length_mats;
@@ -98,16 +99,19 @@ void calculate_micro_xs(   double p_energy, int nuc, long n_isotopes,
                            long n_gridpoints,
                            double *  egrid, int *  index_data,
                            NuclideGridPoint *  nuclide_grids,
+                           double * nuclide_grid_energy,
                            long idx, double *  xs_vector, int grid_type, int hash_bins );
 void calculate_macro_xs( double p_energy, int mat, long n_isotopes,
                          long n_gridpoints, int *  num_nucs,
                          double *  concs,
                          double *  egrid, int *  index_data,
                          NuclideGridPoint *  nuclide_grids,
+                         double * nuclide_grid_energy,
                          int *  mats,
                          double *  macro_xs_vector, int grid_type, int hash_bins, int max_num_nucs );
 long grid_search( long n, double quarry, double *  A);
 long grid_search_nuclide( long n, double quarry, NuclideGridPoint * A, long low, long high);
+long grid_search_nuclide_energy( long n, double quarry, const double * A, long low, long high);
 int pick_mat( uint64_t * seed );
 double LCG_random_double(uint64_t * seed);
 uint64_t fast_forward_LCG(uint64_t seed, uint64_t n);

@@ -49,6 +49,7 @@ unsigned long long run_event_based_simulation(Inputs in, SimulationData SD, int 
 	map(to: SD.unionized_energy_array[:SD.length_unionized_energy_array])\
 	map(to: SD.index_grid[:SD.length_index_grid])\
 	map(to: SD.nuclide_grid[:SD.length_nuclide_grid])\
+	map(to: SD.nuclide_grid_energy[:SD.length_nuclide_grid])\
   map(from: verification[:in.lookups])
 	for( int i = 0; i < in.lookups; i++ )
 	{
@@ -78,6 +79,7 @@ unsigned long long run_event_based_simulation(Inputs in, SimulationData SD, int 
 				SD.unionized_energy_array, // 1-D Unionized energy array
 				SD.index_grid,   // Flattened 2-D grid holding indices into nuclide grid for each unionized energy level
 				SD.nuclide_grid, // Flattened 2-D grid holding energy levels and XS_data for all nuclides in simulation
+				SD.nuclide_grid_energy, // OPT: Energy-only array for cache-efficient binary search
 				SD.mats,         // Flattened 2-D array with nuclide indices defining composition of each type of material
 				macro_xs_vector, // 1-D array with result of the macroscopic cross section (5 different reaction channels)
 				in.grid_type,    // Lookup type (nuclide, hash, or unionized)
@@ -119,6 +121,7 @@ void calculate_micro_xs(   double p_energy, int nuc, long n_isotopes,
                            long n_gridpoints,
                            double *  egrid, int *  index_data,
                            NuclideGridPoint *  nuclide_grids,
+                           double * nuclide_grid_energy,
                            long idx, double *  xs_vector, int grid_type, int hash_bins ){
 	// Variables
 	double f;
@@ -129,7 +132,7 @@ void calculate_micro_xs(   double p_energy, int nuc, long n_isotopes,
 	if( grid_type == NUCLIDE )
 	{
 		// Perform binary search on the Nuclide Grid to find the index
-		idx = grid_search_nuclide( n_gridpoints, p_energy, &nuclide_grids[nuc*n_gridpoints], 0, n_gridpoints-1);
+		idx = grid_search_nuclide_energy( n_gridpoints, p_energy, &nuclide_grid_energy[nuc*n_gridpoints], 0, n_gridpoints-1);
 
 		// pull ptr from nuclide grid and check to ensure that
 		// we're not reading off the end of the nuclide's grid
@@ -162,15 +165,15 @@ void calculate_micro_xs(   double p_energy, int nuc, long n_isotopes,
 		// Check edge cases to make sure energy is actually between these
 		// Then, if things look good, search for gridpoint in the nuclide grid
 		// within the lower and higher limits we've calculated.
-		double e_low  = nuclide_grids[nuc*n_gridpoints + u_low].energy;
-		double e_high = nuclide_grids[nuc*n_gridpoints + u_high].energy;
+		double e_low  = nuclide_grid_energy[nuc*n_gridpoints + u_low];
+		double e_high = nuclide_grid_energy[nuc*n_gridpoints + u_high];
 		int lower;
 		if( p_energy <= e_low )
 			lower = 0;
 		else if( p_energy >= e_high )
 			lower = n_gridpoints - 1;
 		else
-			lower = grid_search_nuclide( n_gridpoints, p_energy, &nuclide_grids[nuc*n_gridpoints], u_low, u_high);
+			lower = grid_search_nuclide_energy( n_gridpoints, p_energy, &nuclide_grid_energy[nuc*n_gridpoints], u_low, u_high);
 
 		if( lower == n_gridpoints - 1 )
 			low = &nuclide_grids[nuc*n_gridpoints + lower - 1];
@@ -217,6 +220,7 @@ void calculate_macro_xs( double p_energy, int mat, long n_isotopes,
                          double *  concs,
                          double *  egrid, int *  index_data,
                          NuclideGridPoint *  nuclide_grids,
+                         double * nuclide_grid_energy,
                          int *  mats,
                          double *  macro_xs_vector, int grid_type, int hash_bins, int max_num_nucs ){
 	int p_nuc; // the nuclide we are looking up
@@ -236,8 +240,8 @@ void calculate_macro_xs( double p_energy, int mat, long n_isotopes,
 		idx = grid_search( n_isotopes * n_gridpoints, p_energy, egrid);	
 	else if( grid_type == HASH )
 	{
-		double du = 1.0 / hash_bins;
-		idx = p_energy / du;
+		idx = (long)(p_energy * (double)hash_bins);
+		if( idx >= hash_bins ) idx = hash_bins - 1;
 	}
 	
 	// Once we find the pointer array on the UEG, we can pull the data
@@ -257,7 +261,7 @@ void calculate_macro_xs( double p_energy, int mat, long n_isotopes,
 		conc = concs[mat*max_num_nucs + j];
 		calculate_micro_xs( p_energy, p_nuc, n_isotopes,
 		                    n_gridpoints, egrid, index_data,
-		                    nuclide_grids, idx, xs_vector, grid_type, hash_bins );
+		                    nuclide_grids, nuclide_grid_energy, idx, xs_vector, grid_type, hash_bins );
 		for( int k = 0; k < 5; k++ )
 			macro_xs_vector[k] += xs_vector[k] * conc;
 	}
@@ -315,6 +319,44 @@ long grid_search_nuclide( long n, double quarry, NuclideGridPoint * A, long low,
 		length = upperLimit - lowerLimit;
 	}
 	
+	return lowerLimit;
+}
+
+// OPT: Binary search on energy-only array with hybrid linear scan for small ranges.
+// Uses a separate double[] instead of NuclideGridPoint[] for 6x better cache utilization.
+// For small ranges (<=8), linear scan avoids branch misprediction on wide-SIMD GPUs.
+long grid_search_nuclide_energy( long n, double quarry, const double * A, long low, long high)
+{
+	long length = high - low;
+
+	// OPT: Linear scan for small ranges — avoids branch misprediction
+	if( length <= 8 )
+	{
+		for( long i = low; i < high; i++ )
+		{
+			if( A[i+1] > quarry )
+				return i;
+		}
+		return high - 1;
+	}
+
+	// Binary search on contiguous energy-only array
+	long lowerLimit = low;
+	long upperLimit = high;
+	long examinationPoint;
+
+	while( length > 1 )
+	{
+		examinationPoint = lowerLimit + ( length / 2 );
+
+		if( A[examinationPoint] > quarry )
+			upperLimit = examinationPoint;
+		else
+			lowerLimit = examinationPoint;
+
+		length = upperLimit - lowerLimit;
+	}
+
 	return lowerLimit;
 }
 
