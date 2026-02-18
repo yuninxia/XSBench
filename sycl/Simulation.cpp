@@ -1,184 +1,332 @@
 #include "XSbench_header.h"
 
 ////////////////////////////////////////////////////////////////////////////////////
-// BASELINE FUNCTIONS
+// LEO-OPTIMIZED SYCL FUNCTIONS
 ////////////////////////////////////////////////////////////////////////////////////
-// All "baseline" code is at the top of this file. The baseline code is a simple
-// implementation of the algorithm, with only minor CPU optimizations in place.
-// Following these functions are a number of optimized variants,
-// which each deploy a different combination of optimizations strategies. By
-// default, XSBench will only run the baseline implementation. Optimized variants
-// are not yet implemented in this SYCL port.
+// Optimizations based on Leo's back-slicing root cause analysis on Intel PVC
+// which identified memory-latency stalls as the dominant bottleneck (83.3% stall
+// ratio). Top 3 stalls (47.9% combined) are in grid_search_nuclide binary search
+// comparison and nuclide_grids energy loads.
+//
+// OPT 1: USM (Unified Shared Memory) instead of buffer/accessor
+//   Raw device pointers avoid accessor indirection overhead.
+//
+// OPT 2: Energy field extraction (AoS → separate energy array)
+//   Binary search only reads the 8-byte energy field but NuclideGridPoint is
+//   48 bytes (6 doubles). A separate energy-only array gives 6x better cache
+//   line utilization during the search loop. Full struct is only loaded after
+//   the search locates the correct index for interpolation.
+//
+// OPT 3: Hybrid linear/binary search for small ranges
+//   With hash grid mode, the binary search range (u_low..u_high) is typically
+//   small. For ranges <= 8 elements, a linear scan avoids branch overhead
+//   and is more predictable on PVC's wide SIMD.
+//
+// OPT 4: Work-group size tuning (64 for PVC)
+//   PVC Xe-HPC execution units work best with sub-group-aligned work-groups.
 ////////////////////////////////////////////////////////////////////////////////////
 
-// use SYCL namespace to reduce symbol names
 using namespace sycl;
+
+// Binary search on energy-only array (8 bytes per element vs 48 bytes with struct)
+long grid_search_energy( long n, double quarry, const double * energy_array, long low, long high)
+{
+	long lowerLimit = low;
+	long upperLimit = high;
+	long examinationPoint;
+	long length = upperLimit - lowerLimit;
+
+	while( length > 1 )
+	{
+		examinationPoint = lowerLimit + ( length / 2 );
+		if( energy_array[examinationPoint] > quarry )
+			upperLimit = examinationPoint;
+		else
+			lowerLimit = examinationPoint;
+		length = upperLimit - lowerLimit;
+	}
+
+	return lowerLimit;
+}
+
+// Hybrid search: linear scan for small ranges, binary search for large
+long grid_search_hybrid( long n, double quarry, const double * energy_array, long low, long high)
+{
+	long range = high - low;
+
+	// For small ranges, linear scan avoids branch misprediction
+	if( range <= 8 )
+	{
+		long best = low;
+		for( long i = low + 1; i <= high; i++ )
+		{
+			if( energy_array[i] <= quarry )
+				best = i;
+			else
+				break;
+		}
+		return best;
+	}
+
+	return grid_search_energy( n, quarry, energy_array, low, high );
+}
+
+long grid_search_usm( long n, double quarry, const double * A)
+{
+	long lowerLimit = 0;
+	long upperLimit = n-1;
+	long examinationPoint;
+	long length = upperLimit - lowerLimit;
+
+	while( length > 1 )
+	{
+		examinationPoint = lowerLimit + ( length / 2 );
+		if( A[examinationPoint] > quarry )
+			upperLimit = examinationPoint;
+		else
+			lowerLimit = examinationPoint;
+		length = upperLimit - lowerLimit;
+	}
+
+	return lowerLimit;
+}
+
+void calculate_micro_xs_usm( double p_energy, int nuc, long n_isotopes,
+		long n_gridpoints,
+		const double * egrid, const int * index_data,
+		const NuclideGridPoint * nuclide_grids,
+		const double * nuclide_grid_energy,
+		long idx, double * xs_vector, int grid_type, int hash_bins )
+{
+	double f;
+	NuclideGridPoint low, high;
+	long low_idx, high_idx;
+
+	if( grid_type == NUCLIDE )
+	{
+		long offset = nuc * n_gridpoints;
+		// OPT 2: Search on energy-only array (8 bytes vs 48 bytes per element)
+		idx = grid_search_energy( n_gridpoints, p_energy, nuclide_grid_energy, offset, offset + n_gridpoints-1);
+		if( (idx - offset) == n_gridpoints - 1 )
+			low_idx = idx - 1;
+		else
+			low_idx = idx;
+	}
+	else if( grid_type == UNIONIZED )
+	{
+		if( index_data[idx * n_isotopes + nuc] == n_gridpoints - 1 )
+			low_idx = nuc*n_gridpoints + index_data[idx * n_isotopes + nuc] - 1;
+		else
+			low_idx = nuc*n_gridpoints + index_data[idx * n_isotopes + nuc];
+	}
+	else // Hash grid
+	{
+		int u_low = index_data[idx * n_isotopes + nuc];
+
+		int u_high;
+		if( idx == hash_bins - 1 )
+			u_high = n_gridpoints - 1;
+		else
+			u_high = index_data[(idx+1)*n_isotopes + nuc] + 1;
+
+		long offset = nuc * n_gridpoints;
+		// OPT 2: Use energy-only array for edge checks and search
+		double e_low  = nuclide_grid_energy[offset + u_low];
+		double e_high = nuclide_grid_energy[offset + u_high];
+		long lower;
+		if( p_energy <= e_low )
+			lower = offset;
+		else if( p_energy >= e_high )
+			lower = offset + n_gridpoints - 1;
+		else
+		{
+			// OPT 3: Hybrid search — linear for small ranges, binary for large
+			lower = grid_search_hybrid( n_gridpoints, p_energy, nuclide_grid_energy, offset+u_low, offset+u_high);
+		}
+
+		if( (lower - offset) == n_gridpoints - 1 )
+			low_idx = lower - 1;
+		else
+			low_idx = lower;
+	}
+
+	high_idx = low_idx + 1;
+	// Only load full 48-byte struct AFTER search has identified the index
+	low = nuclide_grids[low_idx];
+	high = nuclide_grids[high_idx];
+
+	f = (high.energy - p_energy) / (high.energy - low.energy);
+
+	xs_vector[0] = high.total_xs - f * (high.total_xs - low.total_xs);
+	xs_vector[1] = high.elastic_xs - f * (high.elastic_xs - low.elastic_xs);
+	xs_vector[2] = high.absorbtion_xs - f * (high.absorbtion_xs - low.absorbtion_xs);
+	xs_vector[3] = high.fission_xs - f * (high.fission_xs - low.fission_xs);
+	xs_vector[4] = high.nu_fission_xs - f * (high.nu_fission_xs - low.nu_fission_xs);
+}
+
+void calculate_macro_xs_usm( double p_energy, int mat, long n_isotopes,
+		long n_gridpoints, const int * num_nucs,
+		const double * concs,
+		const double * egrid, const int * index_data,
+		const NuclideGridPoint * nuclide_grids,
+		const double * nuclide_grid_energy,
+		const int * mats,
+		double * macro_xs_vector, int grid_type, int hash_bins, int max_num_nucs )
+{
+	int p_nuc;
+	long idx = -1;
+	double conc;
+
+	for( int k = 0; k < 5; k++ )
+		macro_xs_vector[k] = 0;
+
+	if( grid_type == UNIONIZED )
+		idx = grid_search_usm( n_isotopes * n_gridpoints, p_energy, egrid);
+	else if( grid_type == HASH )
+	{
+		double du = 1.0 / hash_bins;
+		idx = p_energy / du;
+	}
+
+	for( int j = 0; j < num_nucs[mat]; j++ )
+	{
+		double xs_vector[5];
+		p_nuc = mats[mat*max_num_nucs + j];
+		conc = concs[mat*max_num_nucs + j];
+		calculate_micro_xs_usm( p_energy, p_nuc, n_isotopes,
+				n_gridpoints, egrid, index_data,
+				nuclide_grids, nuclide_grid_energy,
+				idx, xs_vector, grid_type, hash_bins );
+		for( int k = 0; k < 5; k++ )
+			macro_xs_vector[k] += xs_vector[k] * conc;
+	}
+}
+
 unsigned long long run_event_based_simulation(Inputs in, SimulationData SD, int mype, double * kernel_init_time)
 {
-	
-	////////////////////////////////////////////////////////////////////////////////
-	// SUMMARY: Simulation Data Structure Manifest for "SD" Object
-	// Here we list all heap arrays (and lengths) in SD that would need to be
-	// offloaded manually if using an accelerator with a seperate memory space
-	////////////////////////////////////////////////////////////////////////////////
-	// int * num_nucs;                     // Length = length_num_nucs;
-	// double * concs;                     // Length = length_concs
-	// int * mats;                         // Length = length_mats
-	// double * unionized_energy_array;    // Length = length_unionized_energy_array
-	// int * index_grid;                   // Length = length_index_grid
-	// NuclideGridPoint * nuclide_grid;    // Length = length_nuclide_grid
-	// 
-	// Note: "unionized_energy_array" and "index_grid" can be of zero length
-	//        depending on lookup method.
-	//
-	// Note: "Lengths" are given as the number of objects in the array, not the
-	//       number of bytes.
-	////////////////////////////////////////////////////////////////////////////////
-	
-	// Let's create an extra verification array to reduce manually later on
 	if( mype == 0 ) printf("Allocating an additional %.1lf MB of memory for verification arrays...\n", in.lookups * sizeof(int) /1024.0/1024.0);
 	int * verification_host = (int *) malloc(in.lookups * sizeof(int));
-	
-	// Timers
+
 	double start = get_time();
 	double stop;
 
-	// Scope here is important, as when we exit this blocl we will automatically sync with device
-	// to ensure all work is done and that we can read from verification_host array.
+	// Create SYCL queue
+	queue sycl_q{default_selector_v};
+	if(mype == 0 ) printf("Running on: %s\n", sycl_q.get_device().get_info<sycl::info::device::name>().c_str());
+	if(mype == 0 ) printf("Initializing device buffers (USM) and JIT compiling kernel...\n");
+
+	////////////////////////////////////////////////////////////////////////////////
+	// Allocate device memory with USM
+	////////////////////////////////////////////////////////////////////////////////
+	int * d_num_nucs = sycl::malloc_device<int>(SD.length_num_nucs, sycl_q);
+	double * d_concs = sycl::malloc_device<double>(SD.length_concs, sycl_q);
+	int * d_mats = sycl::malloc_device<int>(SD.length_mats, sycl_q);
+	NuclideGridPoint * d_nuclide_grid = sycl::malloc_device<NuclideGridPoint>(SD.length_nuclide_grid, sycl_q);
+	// OPT 2: Energy-only array for cache-efficient binary search
+	double * d_nuclide_grid_energy = sycl::malloc_device<double>(SD.length_nuclide_grid, sycl_q);
+	int * d_verification = sycl::malloc_device<int>(in.lookups, sycl_q);
+
+	// Handle potentially empty arrays (hash/nuclide grid modes don't use these)
+	long ue_len = SD.length_unionized_energy_array > 0 ? SD.length_unionized_energy_array : 1;
+	long ig_len = SD.length_index_grid > 0 ? SD.length_index_grid : 1;
+	if( SD.length_unionized_energy_array == 0 )
+		SD.unionized_energy_array = (double *) malloc(sizeof(double));
+	if( SD.length_index_grid == 0 )
+		SD.index_grid = (int *) malloc(sizeof(int));
+
+	double * d_egrid = sycl::malloc_device<double>(ue_len, sycl_q);
+	int * d_index_grid = sycl::malloc_device<int>(ig_len, sycl_q);
+
+	// Copy data to device
+	sycl_q.memcpy(d_num_nucs, SD.num_nucs, SD.length_num_nucs * sizeof(int));
+	sycl_q.memcpy(d_concs, SD.concs, SD.length_concs * sizeof(double));
+	sycl_q.memcpy(d_mats, SD.mats, SD.length_mats * sizeof(int));
+	sycl_q.memcpy(d_nuclide_grid, SD.nuclide_grid, SD.length_nuclide_grid * sizeof(NuclideGridPoint));
+	sycl_q.memcpy(d_nuclide_grid_energy, SD.nuclide_grid_energy, SD.length_nuclide_grid * sizeof(double));
+	sycl_q.memcpy(d_egrid, SD.unionized_energy_array, ue_len * sizeof(double));
+	sycl_q.memcpy(d_index_grid, SD.index_grid, ig_len * sizeof(int));
+	sycl_q.wait();
+
+	////////////////////////////////////////////////////////////////////////////////
+	// OPT 4: Launch kernel with nd_range (work-group size = 64 for PVC)
+	////////////////////////////////////////////////////////////////////////////////
+	int wg_size = 64;
+	int global_size = ((in.lookups + wg_size - 1) / wg_size) * wg_size;
+
+	// Capture scalars for kernel lambda
+	int lookups = in.lookups;
+	long n_isotopes = in.n_isotopes;
+	long n_gridpoints = in.n_gridpoints;
+	int grid_type = in.grid_type;
+	int hash_bins = in.hash_bins;
+	int max_num_nucs = SD.max_num_nucs;
+
+	sycl_q.submit([&](handler &cgh)
 	{
-		// create a queue using the default device for the platform (cpu, gpu)
-
-		queue sycl_q{default_selector_v};
-		if(mype == 0 ) printf("Running on: %s\n", sycl_q.get_device().get_info<sycl::info::device::name>().c_str());
-		if(mype == 0 ) printf("Initializing device buffers and JIT compiling kernel...\n");
-	
-		////////////////////////////////////////////////////////////////////////////////
-		// Create Device Buffers
-		////////////////////////////////////////////////////////////////////////////////
-
-		// assign SYCL buffer to existing memory
-		buffer<int, 1> num_nucs_d(SD.num_nucs,SD.length_num_nucs);
-		buffer<double, 1> concs_d(SD.concs, SD.length_concs);
-		buffer<int, 1> mats_d(SD.mats, SD.length_mats);
-		buffer<NuclideGridPoint, 1> nuclide_grid_d(SD.nuclide_grid, SD.length_nuclide_grid);
-		buffer<int, 1> verification_d(verification_host, in.lookups);
-
-		// These two are a bit of a hack. Sometimes they are empty buffers (if using hash or nuclide
-		// grid methods). OpenCL will throw an example when we try to create an empty buffer. So, we
-		// will just allocate some memory for them and move them as normal. The rest of our code
-		// won't actually use them if they aren't needed, so this is safe. Probably a cleaner way
-		// of doing this.
-		if( SD.length_unionized_energy_array == 0 )
+		cgh.parallel_for<class kernel>(nd_range<1>(global_size, wg_size), [=](nd_item<1> item)
 		{
-			SD.length_unionized_energy_array = 1;
-			SD.unionized_energy_array = (double *) malloc(sizeof(double));
-		}
-		buffer<double,1> unionized_energy_array_d(SD.unionized_energy_array, SD.length_unionized_energy_array);
-		if( SD.length_index_grid == 0 )
-		{
-			SD.length_index_grid = 1;
-			SD.index_grid = (int *) malloc(sizeof(int));
-		}
-		// For the unionized grid, this is a large array. Enforce that it is able to be allocated on the
-		// OpenCL device (as some OpenCL devices have fairly low limts here for some reason...)
-		size_t index_grid_allocation_sz = ceil((SD.length_index_grid * sizeof(int)));
-		assert( index_grid_allocation_sz <= sycl_q.get_device().get_info<sycl::info::device::max_mem_alloc_size>() );
-		buffer<int, 1> index_grid_d(SD.index_grid, (unsigned long long ) SD.length_index_grid);
-		
-		////////////////////////////////////////////////////////////////////////////////
-		// Define Device Kernel
-		////////////////////////////////////////////////////////////////////////////////
+			size_t i = item.get_global_id(0);
 
-		// queue a kernel to be run, as a lambda
-		sycl_q.submit([&](handler &cgh)
+			if( i >= (size_t)lookups )
+				return;
+
+			uint64_t seed = STARTING_SEED;
+			seed = fast_forward_LCG(seed, 2*i);
+
+			double p_energy = LCG_random_double(&seed);
+			int mat         = pick_mat(&seed);
+
+			double macro_xs_vector[5] = {0};
+
+			calculate_macro_xs_usm(
+					p_energy, mat, n_isotopes, n_gridpoints,
+					d_num_nucs, d_concs, d_egrid, d_index_grid,
+					d_nuclide_grid, d_nuclide_grid_energy, d_mats,
+					macro_xs_vector, grid_type, hash_bins, max_num_nucs );
+
+			double max = -1.0;
+			int max_idx = 0;
+			for(int j = 0; j < 5; j++ )
+			{
+				if( macro_xs_vector[j] > max )
 				{
-				////////////////////////////////////////////////////////////////////////////////
-				// Create Device Accessors for Device Buffers
-				////////////////////////////////////////////////////////////////////////////////
-				auto num_nucs = num_nucs_d.get_access<access::mode::read>(cgh);
-				auto concs = concs_d.get_access<access::mode::read>(cgh);
-				auto mats = mats_d.get_access<access::mode::read>(cgh);
-				auto nuclide_grid = nuclide_grid_d.get_access<access::mode::read>(cgh);
-				auto verification = verification_d.get_access<access::mode::write>(cgh);
-				auto unionized_energy_array = unionized_energy_array_d.get_access<access::mode::read>(cgh);
-				auto index_grid = index_grid_d.get_access<access::mode::read>(cgh);
+					max = macro_xs_vector[j];
+					max_idx = j;
+				}
+			}
+			d_verification[i] = max_idx+1;
+		});
+	});
 
-				////////////////////////////////////////////////////////////////////////////////
-				// XS Lookup Simulation Loop
-				////////////////////////////////////////////////////////////////////////////////
-				cgh.parallel_for<kernel>(range<1>(in.lookups), [=](id<1> idx)
-					{
-					// get the index to operate on, first dimemsion
-					size_t i = idx[0];
+	sycl_q.wait();
+	stop = get_time();
+	if(mype==0) printf("Kernel initialization, compilation, and launch took %.2lf seconds.\n", stop-start);
+	if(mype==0) printf("Beginning event based simulation...\n");
 
-					// Set the initial seed value
-					uint64_t seed = STARTING_SEED;	
+	// Copy verification results back to host
+	sycl_q.memcpy(verification_host, d_verification, in.lookups * sizeof(int)).wait();
 
-					// Forward seed to lookup index (we need 2 samples per lookup)
-					seed = fast_forward_LCG(seed, 2*i);
-
-					// Randomly pick an energy and material for the particle
-					double p_energy = LCG_random_double(&seed);
-					int mat         = pick_mat(&seed); 
-
-					// debugging
-					//printf("E = %lf mat = %d\n", p_energy, mat);
-
-					double macro_xs_vector[5] = {0};
-
-					// Perform macroscopic Cross Section Lookup
-					calculate_macro_xs(
-							p_energy,        // Sampled neutron energy (in lethargy)
-							mat,             // Sampled material type index neutron is in
-							in.n_isotopes,   // Total number of isotopes in simulation
-							in.n_gridpoints, // Number of gridpoints per isotope in simulation
-							num_nucs,     // 1-D array with number of nuclides per material
-							concs,        // Flattened 2-D array with concentration of each nuclide in each material
-							unionized_energy_array, // 1-D Unionized energy array
-							index_grid,   // Flattened 2-D grid holding indices into nuclide grid for each unionized energy level
-							nuclide_grid, // Flattened 2-D grid holding energy levels and XS_data for all nuclides in simulation
-							mats,         // Flattened 2-D array with nuclide indices defining composition of each type of material
-							macro_xs_vector, // 1-D array with result of the macroscopic cross section (5 different reaction channels)
-							in.grid_type,    // Lookup type (nuclide, hash, or unionized)
-							in.hash_bins,    // Number of hash bins used (if using hash lookup type)
-							SD.max_num_nucs  // Maximum number of nuclides present in any material
-							);
-
-					// For verification, and to prevent the compiler from optimizing
-					// all work out, we interrogate the returned macro_xs_vector array
-					// to find its maximum value index, then increment the verification
-					// value by that index. In this implementation, we store to a global
-					// array that will get tranferred back and reduced on the host.
-					double max = -1.0;
-					int max_idx = 0;
-					for(int j = 0; j < 5; j++ )
-					{
-						if( macro_xs_vector[j] > max )
-						{
-							max = macro_xs_vector[j];
-							max_idx = j;
-						}
-					}
-					verification[i] = max_idx+1;
-
-					});
-				});
-		stop = get_time();
-		if(mype==0) printf("Kernel initialization, compilation, and launch took %.2lf seconds.\n", stop-start);
-		if(mype==0) printf("Beginning event based simulation...\n");
-	}
+	// Free device memory
+	sycl::free(d_num_nucs, sycl_q);
+	sycl::free(d_concs, sycl_q);
+	sycl::free(d_mats, sycl_q);
+	sycl::free(d_nuclide_grid, sycl_q);
+	sycl::free(d_nuclide_grid_energy, sycl_q);
+	sycl::free(d_egrid, sycl_q);
+	sycl::free(d_index_grid, sycl_q);
+	sycl::free(d_verification, sycl_q);
 
 	// Host reduces the verification array
 	unsigned long long verification_scalar = 0;
 	for( int i = 0; i < in.lookups; i++ )
 		verification_scalar += verification_host[i];
 
+	free(verification_host);
 	return verification_scalar;
 }
 
 
-// binary search for energy on unionized energy grid
-// returns lower index
+// Keep original template versions for compatibility (used by GridInit.cpp at host scope)
 template <class T>
 long grid_search( long n, double quarry, T A)
 {
@@ -190,71 +338,49 @@ long grid_search( long n, double quarry, T A)
 	while( length > 1 )
 	{
 		examinationPoint = lowerLimit + ( length / 2 );
-
 		if( A[examinationPoint] > quarry )
 			upperLimit = examinationPoint;
 		else
 			lowerLimit = examinationPoint;
-
 		length = upperLimit - lowerLimit;
 	}
-
 	return lowerLimit;
 }
 
-// Calculates the microscopic cross section for a given nuclide & energy
 template <class Double_Type, class Int_Type, class NGP_Type>
 void calculate_micro_xs(   double p_energy, int nuc, long n_isotopes,
 		long n_gridpoints,
 		Double_Type  egrid, Int_Type  index_data,
 		NGP_Type  nuclide_grids,
 		long idx, double *  xs_vector, int grid_type, int hash_bins ){
-	// Variables
 	double f;
 	NuclideGridPoint low, high;
 	long low_idx, high_idx;
 
-	// If using only the nuclide grid, we must perform a binary search
-	// to find the energy location in this particular nuclide's grid.
 	if( grid_type == NUCLIDE )
 	{
-		// Perform binary search on the Nuclide Grid to find the index
 		long offset = nuc * n_gridpoints;
 		idx = grid_search_nuclide( n_gridpoints, p_energy, nuclide_grids, offset, offset + n_gridpoints-1);
-
-		// pull ptr from nuclide grid and check to ensure that
-		// we're not reading off the end of the nuclide's grid
 		if( idx == n_gridpoints - 1 )
 			low_idx = idx - 1;
 		else
 			low_idx = idx;
 	}
-	else if( grid_type == UNIONIZED) // Unionized Energy Grid - we already know the index, no binary search needed.
+	else if( grid_type == UNIONIZED)
 	{
-		// pull ptr from energy grid and check to ensure that
-		// we're not reading off the end of the nuclide's grid
 		if( index_data[idx * n_isotopes + nuc] == n_gridpoints - 1 )
 			low_idx = nuc*n_gridpoints + index_data[idx * n_isotopes + nuc] - 1;
 		else
-		{
 			low_idx = nuc*n_gridpoints + index_data[idx * n_isotopes + nuc];
-		}
 	}
-	else // Hash grid
+	else
 	{
-		// load lower bounding index
 		int u_low = index_data[idx * n_isotopes + nuc];
-
-		// Determine higher bounding index
 		int u_high;
 		if( idx == hash_bins - 1 )
 			u_high = n_gridpoints - 1;
 		else
 			u_high = index_data[(idx+1)*n_isotopes + nuc] + 1;
-
-		// Check edge cases to make sure energy is actually between these
-		// Then, if things look good, search for gridpoint in the nuclide grid
-		// within the lower and higher limits we've calculated.
 		double e_low  = nuclide_grids[nuc*n_gridpoints + u_low].energy;
 		double e_high = nuclide_grids[nuc*n_gridpoints + u_high].energy;
 		long lower;
@@ -267,7 +393,6 @@ void calculate_micro_xs(   double p_energy, int nuc, long n_isotopes,
 			long offset = nuc*n_gridpoints;
 			lower = grid_search_nuclide( n_gridpoints, p_energy, nuclide_grids, offset+u_low, offset+u_high);
 		}
-
 		if( (lower % n_gridpoints) == n_gridpoints - 1 )
 			low_idx = lower - 1;
 		else
@@ -277,27 +402,14 @@ void calculate_micro_xs(   double p_energy, int nuc, long n_isotopes,
 	high_idx = low_idx + 1;
 	low = nuclide_grids[low_idx];
 	high = nuclide_grids[high_idx];
-
-	// calculate the re-useable interpolation factor
 	f = (high.energy - p_energy) / (high.energy - low.energy);
-
-	// Total XS
 	xs_vector[0] = high.total_xs - f * (high.total_xs - low.total_xs);
-
-	// Elastic XS
 	xs_vector[1] = high.elastic_xs - f * (high.elastic_xs - low.elastic_xs);
-
-	// Absorbtion XS
 	xs_vector[2] = high.absorbtion_xs - f * (high.absorbtion_xs - low.absorbtion_xs);
-
-	// Fission XS
 	xs_vector[3] = high.fission_xs - f * (high.fission_xs - low.fission_xs);
-
-	// Nu Fission XS
 	xs_vector[4] = high.nu_fission_xs - f * (high.nu_fission_xs - low.nu_fission_xs);
 }
 
-// Calculates macroscopic cross section based on a given material & energy 
 template <class Double_Type, class Int_Type, class NGP_Type, class E_GRID_TYPE, class INDEX_TYPE>
 void calculate_macro_xs( double p_energy, int mat, long n_isotopes,
 		long n_gridpoints, Int_Type  num_nucs,
@@ -306,37 +418,21 @@ void calculate_macro_xs( double p_energy, int mat, long n_isotopes,
 		NGP_Type  nuclide_grids,
 		Int_Type  mats,
 		double * macro_xs_vector, int grid_type, int hash_bins, int max_num_nucs ){
-	int p_nuc; // the nuclide we are looking up
-	long idx = -1;	
-	double conc; // the concentration of the nuclide in the material
+	int p_nuc;
+	long idx = -1;
+	double conc;
 
-	// cleans out macro_xs_vector
 	for( int k = 0; k < 5; k++ )
 		macro_xs_vector[k] = 0;
 
-	// If we are using the unionized energy grid (UEG), we only
-	// need to perform 1 binary search per macroscopic lookup.
-	// If we are using the nuclide grid search, it will have to be
-	// done inside of the "calculate_micro_xs" function for each different
-	// nuclide in the material.
 	if( grid_type == UNIONIZED )
-		idx = grid_search( n_isotopes * n_gridpoints, p_energy, egrid);	
+		idx = grid_search( n_isotopes * n_gridpoints, p_energy, egrid);
 	else if( grid_type == HASH )
 	{
 		double du = 1.0 / hash_bins;
 		idx = p_energy / du;
 	}
 
-	// Once we find the pointer array on the UEG, we can pull the data
-	// from the respective nuclide grids, as well as the nuclide
-	// concentration data for the material
-	// Each nuclide from the material needs to have its micro-XS array
-	// looked up & interpolatied (via calculate_micro_xs). Then, the
-	// micro XS is multiplied by the concentration of that nuclide
-	// in the material, and added to the total macro XS array.
-	// (Independent -- though if parallelizing, must use atomic operations
-	//  or otherwise control access to the xs_vector and macro_xs_vector to
-	//  avoid simulataneous writing to the same data structure)
 	for( int j = 0; j < num_nucs[mat]; j++ )
 	{
 		double xs_vector[5];
@@ -350,17 +446,8 @@ void calculate_macro_xs( double p_energy, int mat, long n_isotopes,
 	}
 }
 
-// picks a material based on a probabilistic distribution
 int pick_mat( unsigned long * seed )
 {
-	// I have a nice spreadsheet supporting these numbers. They are
-	// the fractions (by volume) of material in the core. Not a 
-	// *perfect* approximation of where XS lookups are going to occur,
-	// but this will do a good job of biasing the system nonetheless.
-
-	// Also could be argued that doing fractions by weight would be 
-	// a better approximation, but volume does a good enough job for now.
-
 	double dist[12];
 	dist[0]  = 0.140;	// fuel
 	dist[1]  = 0.052;	// cladding
@@ -377,7 +464,6 @@ int pick_mat( unsigned long * seed )
 
 	double roll = LCG_random_double(seed);
 
-	// makes a pick based on the distro
 	for( int i = 0; i < 12; i++ )
 	{
 		double running = 0;
@@ -392,17 +478,15 @@ int pick_mat( unsigned long * seed )
 
 double LCG_random_double(uint64_t * seed)
 {
-	// LCG parameters
 	const uint64_t m = 9223372036854775808ULL; // 2^63
 	const uint64_t a = 2806196910506780709ULL;
 	const uint64_t c = 1ULL;
 	*seed = (a * (*seed) + c) % m;
 	return (double) (*seed) / (double) m;
-}	
+}
 
 uint64_t fast_forward_LCG(uint64_t seed, uint64_t n)
 {
-	// LCG parameters
 	const uint64_t m = 9223372036854775808ULL; // 2^63
 	uint64_t a = 2806196910506780709ULL;
 	uint64_t c = 1ULL;
@@ -412,7 +496,7 @@ uint64_t fast_forward_LCG(uint64_t seed, uint64_t n)
 	uint64_t a_new = 1;
 	uint64_t c_new = 0;
 
-	while(n > 0) 
+	while(n > 0)
 	{
 		if(n & 1)
 		{
@@ -426,5 +510,4 @@ uint64_t fast_forward_LCG(uint64_t seed, uint64_t n)
 	}
 
 	return (a_new * seed + c_new) % m;
-
 }

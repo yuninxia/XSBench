@@ -65,6 +65,7 @@ typedef struct{
 	double * unionized_energy_array;    // Length = length_unionized_energy_array
 	int * index_grid;                   // Length = length_index_grid
 	NuclideGridPoint * nuclide_grid;    // Length = length_nuclide_grid
+	double * nuclide_grid_energy;       // Length = length_nuclide_grid (energy-only, for binary search)
 	long length_num_nucs;
 	long length_concs;
 	long length_mats;
